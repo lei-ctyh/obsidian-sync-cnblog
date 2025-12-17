@@ -1,10 +1,28 @@
 import SyncCnblogPlugin from "main";
-import {arrayBufferToBase64, CachedMetadata, EmbedCache, getAllTags, normalizePath, TFile} from "obsidian";
+import {arrayBufferToBase64, CachedMetadata, EmbedCache, getAllTags, normalizePath, Notice, TFile} from "obsidian";
 import {parseRespXml} from "./XmlUtil";
 import WeblogClient from "./WeblogClient";
 import {ApiType} from "../enum/ApiType";
 import {Post} from "../model/structs/Post";
 import CacheUtil from "./CacheUtil";
+
+function normalizeEmbedLink(raw: string | undefined): string {
+	let link = (raw ?? "").trim();
+	if (!link) return "";
+	link = link.split("|")[0].split("#")[0].trim();
+	link = normalizePath(link);
+	if (link.startsWith("/")) link = link.slice(1);
+	return link;
+}
+
+function isHttpUrl(raw: string | undefined): boolean {
+	return /^https?:\/\//i.test((raw ?? "").trim());
+}
+
+function isLikelyImageLink(raw: string | undefined): boolean {
+	const link = normalizeEmbedLink(raw);
+	return /\.(jpe?g|png|svg|gif|webp)$/i.test(link);
+}
 
 export async function getMdContent(file: TFile): Promise<string> {
 	const {vault} = SyncCnblogPlugin.getPluginThis().app;
@@ -53,19 +71,35 @@ export function findKeywords(file: TFile): string {
  * @returns TFile 图片TFile对象 | null 说明图片不存在
  */
 export function getImg(embed: EmbedCache, file: TFile): TFile | null {
-	// 当前路径
-	let currentPath = file.parent
-	let imgLink = embed.link;
-	let metadataCache = SyncCnblogPlugin.getPluginThis().app.metadataCache;
-	return metadataCache.getFirstLinkpathDest(imgLink, "/");
+	let imgLink = embed.link?.trim();
+	if (!imgLink) return null;
+
+	// 网络图片不需要作为本地附件读取
+	if (isHttpUrl(imgLink)) return null;
+
+	imgLink = normalizeEmbedLink(imgLink);
+	if (!imgLink) return null;
+
+	const metadataCache = SyncCnblogPlugin.getPluginThis().app.metadataCache;
+	// 用当前文件路径作为 sourcePath，保证相对路径按 md 所在目录解析
+	return metadataCache.getFirstLinkpathDest(imgLink, file.path);
 
 }
 
 export async function uploadImgs(embeds: EmbedCache[], uploadImgs: [string, string] [], file: TFile, plugin: SyncCnblogPlugin): Promise<Map<string, string>[]> {
 	let rtnImgs: Map<string, string>[] = [];
+	const missingLocalImages = new Set<string>();
 	// 批量处理
 	const imgBatchPromises = embeds.map(async (embed) => {
 		let img = getImg(embed, file);
+
+		if (img == null) {
+			// 只提示“疑似本地图片”的缺失，避免把网络图/非图片附件算进去
+			if (!isHttpUrl(embed.link) && isLikelyImageLink(embed.link)) {
+				missingLocalImages.add(embed.link);
+			}
+			return;
+		}
 
 		if (img != null) {
 			/**
@@ -118,6 +152,9 @@ export async function uploadImgs(embeds: EmbedCache[], uploadImgs: [string, stri
 	});
 	// 使用 Promise.all 进行并行处理
 	await Promise.all(imgBatchPromises);
+	if (missingLocalImages.size > 0) {
+		new Notice("未找到本地图片：" + Array.from(missingLocalImages).join(", "));
+	}
 	return rtnImgs;
 }
 
@@ -146,9 +183,16 @@ export async function replaceImgLocalToNet(mdContent: string, embeds: Map<string
 		let selectedContent = mdContent.substring(Number(start_offset), Number(end_offset));
 		if (url != undefined) {
 			if (url != "不支持展示的附件") {
-				// 替换描述
-				selectedContent = selectedContent.replace(/!\[.*?]/g, "![" + link + "]");
-				selectedContent = selectedContent.replace(/\((.*?)\)/g, '(' + url + ')');
+				// 兼容 Obsidian wiki 风格：![[path/to.png]] 或 ![[path/to.png|alias]]
+				// 这类语法没有 ()，用原来的正则会被截断成 ![xxx]]
+				const isWikiEmbed = typeof original === "string" ? original.trim().startsWith("![[") : selectedContent.trim().startsWith("![[");
+				if (isWikiEmbed) {
+					selectedContent = `![${link}](${url})`;
+				} else {
+					// 标准 Markdown 图片：![alt](path)
+					selectedContent = selectedContent.replace(/!\[[^\]]*\]/g, "![" + link + "]");
+					selectedContent = selectedContent.replace(/\(([^)]*)\)/g, '(' + url + ')');
+				}
 			} else {
 				selectedContent = "";
 			}

@@ -134,6 +134,16 @@ export class SyncCnblogSettingTab extends PluginSettingTab {
 				})
 			);
 
+		new Setting(contentEl)
+			.setName('Debug')
+			.setDesc('打开 Debug 模式')
+			.addToggle(toggle => toggle
+				.setTooltip('打开 Debug 模式后，会输出错误日志到控制台')
+				.setValue(CacheUtil.getSettings().debugMode)
+				.onChange(async (value) => {
+					CacheUtil.getSettings().debugMode = value;
+					await CacheUtil.saveSettings();
+				}));
 	}
 
 
